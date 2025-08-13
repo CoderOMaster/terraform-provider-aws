@@ -17,7 +17,7 @@ data "aws_region" "current" {}
 data "aws_availability_zones" "available" {}
 
 resource "aws_vpc" "main" {
-  cidr_block = "10.10.0.0/16"
+  cidr_block = "10.20.0.0/22"
 }
 
 resource "aws_subnet" "main" {
@@ -51,37 +51,65 @@ resource "aws_route_table_association" "a" {
 resource "aws_autoscaling_group" "app" {
   name                 = "tf-test-asg"
   vpc_zone_identifier  = aws_subnet.main[*].id
-  min_size             = var.asg_min
-  max_size             = var.asg_max
-  desired_capacity     = var.asg_desired
+  min_size             = 1
+  max_size             = 3
+  desired_capacity     = var.app_count
   launch_configuration = aws_launch_configuration.app.name
-}
-
-# For a list of Systems Manager Parameter Store parameters for ECS-optimized AMIs, see:
-# https://docs.aws.amazon.com/AmazonECS/latest/developerguide/retrieve-ecs-optimized_AMI.html
-data "aws_ssm_parameter" "ecs_image_id" {
-  name = "/aws/service/ecs/optimized-ami/amazon-linux-2023/recommended/image_id"
 }
 
 resource "aws_launch_configuration" "app" {
   security_groups = [
     aws_security_group.instance_sg.id,
   ]
-
-  image_id             = data.aws_ssm_parameter.ecs_image_id.value
-  instance_type        = var.instance_type
-  iam_instance_profile = aws_iam_instance_profile.app.name
-  user_data = templatefile("${path.module}/cloud-config.yml", {
-    aws_region         = data.aws_region.current.region
-    ecs_cluster_name   = aws_ecs_cluster.main.name
-    ecs_log_level      = "info"
-    ecs_agent_version  = "latest"
-    ecs_log_group_name = aws_cloudwatch_log_group.ecs.name
-  })
+  key_name                    = var.key_name
+  image_id                    = data.aws_ami.app_ami.id
+  instance_type               = "t2.small"
+  iam_instance_profile        = aws_iam_instance_profile.app.name
+  user_data                   = data.template_file.cloud_config.rendered
   associate_public_ip_address = true
 
   lifecycle {
     create_before_destroy = true
+  }
+}
+
+variable "key_name" {
+  description = "Name of AWS key pair"
+}
+
+variable "az_count" {
+  description = "Number of AZs to cover in a given AWS region"
+  default     = "2"
+}
+
+variable "app_count" {
+  description = "Number of docker containers to run"
+  default     = 2
+}
+
+data "aws_ami" "app_ami" {
+  most_recent = true
+
+  filter {
+    name   = "owner-alias"
+    values = ["amazon"]
+  }
+
+  filter {
+    name   = "name"
+    values = ["amzn-ami-*-amazon-ecs-optimized"]
+  }
+}
+
+data "template_file" "cloud_config" {
+  template = file("${path.module}/cloud-config.yml")
+
+  vars = {
+    aws_region         = data.aws_region.current.name
+    ecs_cluster_name   = aws_ecs_cluster.main.name
+    ecs_log_level      = "info"
+    ecs_agent_version  = "latest"
+    ecs_log_group_name = aws_cloudwatch_log_group.ecs.name
   }
 }
 
@@ -122,14 +150,14 @@ resource "aws_security_group" "instance_sg" {
     to_port   = 22
 
     cidr_blocks = [
-      var.admin_cidr_ingress,
+      aws_vpc.main.cidr_block,
     ]
   }
 
   ingress {
     protocol  = "tcp"
-    from_port = 32768
-    to_port   = 61000
+    from_port = 8080
+    to_port   = 8080
 
     security_groups = [
       aws_security_group.lb_sg.id,
@@ -150,36 +178,40 @@ resource "aws_ecs_cluster" "main" {
   name = "terraform_example_ecs_cluster"
 }
 
-resource "aws_ecs_task_definition" "ghost" {
-  family = "tf_example_ghost_td"
-  container_definitions = templatefile("${path.module}/task-definition.json", {
+data "template_file" "task_definition" {
+  template = file("${path.module}/task-definition.json")
+
+  vars = {
     image_url        = "ghost:latest"
     container_name   = "ghost"
-    log_group_region = data.aws_region.current.region
+    log_group_region = data.aws_region.current.name
     log_group_name   = aws_cloudwatch_log_group.app.name
-  })
+  }
 }
 
-resource "aws_ecs_service" "test" {
+resource "aws_ecs_task_definition" "ghost" {
+  family                = "tf_example_ghost_td"
+  container_definitions = data.template_file.task_definition.rendered
+}
+
+resource "aws_ecs_service" "ghost" {
   name            = "tf-example-ecs-ghost"
   cluster         = aws_ecs_cluster.main.id
   task_definition = aws_ecs_task_definition.ghost.arn
-  desired_count   = var.service_desired
-  iam_role        = aws_iam_role.ecs_service.name
+  desired_count   = var.app_count
 
   load_balancer {
     target_group_arn = aws_alb_target_group.test.id
     container_name   = "ghost"
-    container_port   = "2368"
+    container_port   = 2368
   }
 
   depends_on = [
-    aws_iam_role_policy.ecs_service,
     aws_alb_listener.front_end,
   ]
 }
 
-## IAM
+### IAM
 
 resource "aws_iam_role" "ecs_service" {
   name = "tf_example_ecs_role"
